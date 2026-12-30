@@ -12,6 +12,8 @@ from datetime import datetime
 from typing import Any
 
 import httpx
+
+from dilekce import build_petition
 from bs4 import BeautifulSoup
 from fastmcp import FastMCP
 
@@ -803,6 +805,36 @@ async def yargitay_atif_denetle(metin: str) -> dict[str, Any]:
         "sonuclar": results,
         "uyari": "'bulunamadı' kesin hüküm değildir; kaynak kapsamı sınırlı olabilir.",
     }
+
+
+@mcp.tool
+async def dilekce_udf_olustur(
+    antet: list[str],
+    mahkeme: str,
+    dosya_no: str,
+    taraflar: list[str],
+    konu: str,
+    aciklamalar: list[str],
+    deliller: list[str],
+    sonuc_istem: list[str],
+    tarih: str,
+    imza_adi: str,
+    kararlar: list[dict[str, Any]] | None = None,
+    ekler: list[str] | None = None,
+    hukuki_dayanak: str = "",
+) -> dict[str, Any]:
+    """Dilekçeyi düz metin ve UYAP UDF (base64 ZIP) olarak üretir.
+
+    kararlar: [{gerekce_no, daire, tarih, esas, karar, alinti, dogrulandi}].
+    dogrulandi=true olmayan karar reddedilir. Antet ve kişisel bilgiler
+    parametre olarak verilir; sunucu kodunda saklanmaz.
+    """
+    return build_petition({
+        "antet": antet, "mahkeme": mahkeme, "dosya_no": dosya_no, "taraflar": taraflar,
+        "konu": konu, "aciklamalar": aciklamalar, "deliller": deliller,
+        "sonuc_istem": sonuc_istem, "tarih": tarih, "imza_adi": imza_adi,
+        "kararlar": kararlar or [], "ekler": ekler or [], "hukuki_dayanak": hukuki_dayanak,
+    })
 
 
 if __name__ == "__main__":
