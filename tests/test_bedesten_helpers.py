@@ -61,3 +61,51 @@ class BedestenHelpersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ContextHelpersTest(unittest.TestCase):
+    def test_norm_handles_turkish_case(self):
+        self.assertEqual(server._norm("İSTANBUL Irmak"), "istanbul ırmak")
+
+    def test_canonical_id_strips_prefix(self):
+        self.assertEqual(server._canonical_id("yargitay:123"), "123")
+        self.assertEqual(server._canonical_id("123"), "123")
+
+    def test_proximity_matches_turkish_suffixes_within_window(self):
+        text = "Kiranın artırılması talebi, kiracının ödeme güçlüğü nedeniyle reddedildi."
+        hits = server._proximity_windows(text, ["kira", "ödeme"], window=10)
+        self.assertEqual(len(hits), 1)
+
+    def test_proximity_rejects_terms_far_apart(self):
+        filler = " ".join(["söz"] * 60)
+        text = f"kira {filler} ödeme"
+        self.assertEqual(server._proximity_windows(text, ["kira", "ödeme"], window=5), [])
+
+    def test_proximity_empty_terms_returns_nothing(self):
+        self.assertEqual(server._proximity_windows("metin", []), [])
+
+
+class Bm25AndTypesTest(unittest.TestCase):
+    def test_bm25_ranks_document_with_query_terms_higher(self):
+        docs = {
+            "a": "kiracının tahliye talebi kira bedeli artırımı",
+            "b": "satım sözleşmesi ayıp ihbar süresi",
+        }
+        scores = server._bm25_scores(docs, "kira bedeli tahliye")
+        self.assertGreater(scores["a"], scores["b"])
+
+    def test_bm25_empty_inputs(self):
+        self.assertEqual(server._bm25_scores({}, "kira"), {})
+        self.assertEqual(server._bm25_scores({"a": "kira"}, ""), {"a": 0.0})
+
+    def test_resolve_types_defaults_to_yargitay(self):
+        self.assertEqual(server._resolve_types(None), ["Yargıtay Kararı"])
+
+    def test_resolve_types_accepts_all_courts(self):
+        types = server._resolve_types(server.ALL_TYPES)
+        self.assertIn("Yerel Hukuk Mahkemesi Kararı", types)
+        self.assertIn("İstinaf Hukuk Mahkemesi Kararı", types)
+
+    def test_resolve_types_rejects_unknown(self):
+        with self.assertRaises(ValueError):
+            server._resolve_types(["Anayasa Mahkemesi Kararı"])

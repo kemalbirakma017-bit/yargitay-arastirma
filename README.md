@@ -17,6 +17,11 @@ Bu depo, Adalet Bakanlığı UYAP Mevzuat ve İçtihat / Bedesten üzerinden Yar
 | `yargitay_karar_ara` | Bedesten'de kelime, daire, esas/karar numarası ve tarih ölçütleriyle arama yapar. |
 | `yargitay_karar_metni` | Arama sonucundaki karar kimliğiyle tam metni getirir. |
 | `yargitay_toplu_arastirma` | Arama yapar ve en fazla iki kararın metnini aynı çağrıda getirir. |
+| `yargitay_coklu_arama` | En çok 4 ifadeyle, seçilen karar türlerinde (Yargıtay, Danıştay, yerel, istinaf/BAM, KYB) arar; künyeye göre tekilleştirir. |
+| `yargitay_metin_tara` | Verilen kararların tam metninde terimleri yakınlık penceresiyle tarar. Metni okunamayanlar doğrulanmamış işaretlenir. |
+| `yargitay_baglam_kur` | Hukuki durum için çok ifadeli arama, ilk adayların tam metnini okuma, yerel BM25 sıralaması ve anahtar terim pasajları. Baskın görüşü belirlemez. |
+
+Anlamsal (vektör) arama bu sürümde yoktur; sıralama sözcüksel (BM25) yapılır.
 
 ## Ücretsiz kişisel dağıtım
 

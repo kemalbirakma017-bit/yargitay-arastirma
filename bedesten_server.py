@@ -417,5 +417,270 @@ async def yargitay_toplu_arastirma(
     return results
 
 
+
+# ---------------------------------------------------------------------------
+# Çok ifadeli arama, yakınlık taraması, BM25 sıralaması ve bağlam kurma.
+# Bedesten'in kendi arama ve tam metin uç noktaları kullanılır. Anlamsal
+# (vektör) arama yok: ücretsiz ortamda tüm külliyatı indekslemek mümkün değil.
+# ---------------------------------------------------------------------------
+
+_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+MAX_PHRASES = 4
+MAX_TEXT_DOCS = 10
+DEFAULT_TYPES = ["Yargıtay Kararı"]
+ALL_TYPES = list(KARAR_TURLERI)  # Yargıtay, Danıştay, yerel, istinaf, KYB
+
+
+def _norm(value: str) -> str:
+    """Türkçe büyük/küçük harf farkını gider (İ→i, I→ı)."""
+    return str(value).replace("İ", "i").replace("I", "ı").lower()
+
+
+def _canonical_id(decision_id: str) -> str:
+    return re.sub(r"^yargitay:", "", str(decision_id).strip(), flags=re.IGNORECASE)
+
+
+def _tokens(text: str) -> list[tuple[int, int, str]]:
+    return [(m.start(), m.end(), _norm(m.group())) for m in _TOKEN_RE.finditer(text)]
+
+
+def _proximity_windows(text: str, terms: list[str], window: int = 15,
+                       max_hits: int = 4, snippet: int = 300) -> list[str]:
+    """Tüm terimlerin birbirine en çok `window` kelime uzaklıkta geçtiği pasajlar.
+
+    Eşleşme kelime içinde alt dizge olarak yapılır; Türkçe ekler yakalanır.
+    """
+    terms_n = [_norm(t).strip() for t in terms if str(t).strip()]
+    if not terms_n:
+        return []
+    tokens = _tokens(text)
+    hits: list[str] = []
+    last_end = -1
+    for i, (start, end, word) in enumerate(tokens):
+        if terms_n[0] not in word or start < last_end:
+            continue
+        span = tokens[max(0, i - window): i + window + 1]
+        if all(any(t in item[2] for item in span) for t in terms_n[1:]):
+            a = max(0, start - snippet // 2)
+            b = min(len(text), end + snippet // 2)
+            hits.append(" ".join(text[a:b].split()))
+            last_end = b
+            if len(hits) >= max_hits:
+                break
+    return hits
+
+
+def _stems(text: str) -> list[str]:
+    # Kaba Türkçe kök: ilk 5 harf; ekli biçimleri birleştirir.
+    return [w[:5] for _, _, w in _tokens(text) if len(w) >= 3]
+
+
+def _bm25_scores(docs: dict[str, str], query: str) -> dict[str, float]:
+    """Yerel BM25 sıralaması (sözcüksel, harici model gerektirmez)."""
+    import math
+    q_terms = set(_stems(query))
+    if not q_terms or not docs:
+        return {k: 0.0 for k in docs}
+    doc_stems = {k: _stems(v) for k, v in docs.items()}
+    n = len(doc_stems)
+    avgdl = sum(len(s) for s in doc_stems.values()) / max(1, n)
+    df = {t: sum(1 for s in doc_stems.values() if t in s) for t in q_terms}
+    k1, b = 1.5, 0.75
+    scores: dict[str, float] = {}
+    for key, stems in doc_stems.items():
+        dl = len(stems) or 1
+        score = 0.0
+        for t in q_terms:
+            tf = stems.count(t)
+            if tf == 0:
+                continue
+            idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
+            score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))
+        scores[key] = round(score, 4)
+    return scores
+
+
+async def _multi_search(phrases: list[str], base_args: dict[str, Any],
+                        turler: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """İfade × karar türü için arama yapar, kararları künyeye göre tekilleştirir."""
+    cleaned = [p for p in (str(x).strip() for x in phrases) if p][:MAX_PHRASES]
+    if not cleaned:
+        raise ValueError("En az bir arama ifadesi gerekli.")
+    per_phrase: list[dict[str, Any]] = []
+    merged: dict[str, dict[str, Any]] = {}
+    for tur in turler:
+        for phrase in cleaned:
+            args = {**base_args, "aranan_kelime": phrase, "karar_turu": tur}
+            if tur != "Yargıtay Kararı":
+                args["daire"] = ""  # daire filtresi yalnız Yargıtay'da geçerli
+            res = await _search(args)
+            per_phrase.append({"karar_turu": tur, "ifade": phrase,
+                               "toplam_sonuc": res["toplam_sonuc"], "bu_sayfada": len(res["kararlar"])})
+            for row in res["kararlar"]:
+                if row["id"] in merged:
+                    merged[row["id"]]["bulundugu_ifadeler"].append(phrase)
+                else:
+                    merged[row["id"]] = {**row, "karar_turu": tur, "bulundugu_ifadeler": [phrase]}
+    return per_phrase, list(merged.values())
+
+
+def _resolve_types(karar_turleri: list[str] | None) -> list[str]:
+    if not karar_turleri:
+        return list(DEFAULT_TYPES)
+    unknown = [t for t in karar_turleri if t not in KARAR_TURLERI]
+    if unknown:
+        raise ValueError("Tanınmayan karar_turleri: " + ", ".join(unknown)
+                         + ". Geçerli değerler: " + ", ".join(KARAR_TURLERI))
+    return list(dict.fromkeys(karar_turleri))
+
+
+async def _text_or_error(decision_id: str) -> tuple[str | None, str | None]:
+    try:
+        return await _get_document(decision_id), None
+    except Exception as exc:  # hata kaydı döner; metin uydurulmaz
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+@mcp.tool
+async def yargitay_coklu_arama(
+    ifadeler: list[str],
+    karar_turleri: list[str] | None = None,
+    daire: str = "",
+    baslangic_tarihi: str = "",
+    bitis_tarihi: str = "",
+    siralama: str = "alaka",
+    sayfa_boyutu: int = 10,
+) -> dict[str, Any]:
+    """En çok 4 ifade ile, seçilen karar türlerinde (Yargıtay, Danıştay, yerel
+    hukuk, istinaf/BAM, KYB) Bedesten'de arar. Kararlar künyeye göre tekilleştirilir.
+
+    karar_turleri boşsa yalnız Yargıtay aranır. Tüm türler için
+    karar_turleri=ALL_TYPES değerini gönderin (liste: Yargıtay Kararı,
+    Danıştay Kararı, Yerel Hukuk Mahkemesi Kararı, İstinaf Hukuk Mahkemesi
+    Kararı, Kanun Yararına Bozma Kararları). Liste yalnızca künyedir.
+    """
+    turler = _resolve_types(karar_turleri)
+    base = {
+        "daire": daire, "baslangic_tarihi": baslangic_tarihi, "bitis_tarihi": bitis_tarihi,
+        "siralama": siralama, "sayfa_boyutu": min(50, max(1, int(sayfa_boyutu))), "sayfa": 1,
+    }
+    per_phrase, rows = await _multi_search(ifadeler, base, turler)
+    return {
+        "kaynak_sistemi": "Adalet Bakanlığı UYAP Mevzuat ve İçtihat / Bedesten",
+        "ifadeler": per_phrase,
+        "tekil_karar_sayisi": len(rows),
+        "kararlar": rows,
+        "uyari": "Liste yalnızca künyedir; tam metin okunmadan karar değerlendirilmez.",
+    }
+
+
+@mcp.tool
+async def yargitay_metin_tara(
+    karar_ids: list[str],
+    terimler: list[str],
+    yakinlik: int = 15,
+    en_fazla_karar: int = 5,
+) -> dict[str, Any]:
+    """Verilen kararların TAM metninde terimleri yakınlık penceresiyle tarar.
+
+    Tüm terimler birbirine en çok `yakinlik` kelime uzaklıkta geçen pasajlar
+    döner. Metni okunamayan kararlar 'tam_metin_okundu: false' ile işaretlenir
+    ve doğrulanmamış sayılır.
+    """
+    terms = [t for t in (str(x).strip() for x in terimler) if t]
+    if not terms:
+        raise ValueError("En az bir terim gerekli.")
+    window = min(50, max(3, int(yakinlik)))
+    limit = min(MAX_TEXT_DOCS, max(1, int(en_fazla_karar)))
+    results = []
+    for raw in karar_ids[:limit]:
+        decision_id = _canonical_id(raw)
+        text, error = await _text_or_error(decision_id)
+        if text is None:
+            results.append({"id": f"yargitay:{decision_id}", "tam_metin_okundu": False, "hata": error})
+            continue
+        pencereler = _proximity_windows(text, terms, window=window)
+        results.append({
+            "id": f"yargitay:{decision_id}",
+            "kaynak": f"{PUBLIC_DECISION_URL}/{decision_id}",
+            "tam_metin_okundu": True,
+            "eslesme_sayisi": len(pencereler),
+            "pencereler": pencereler,
+        })
+    return {"terimler": terms, "yakinlik_kelime": window, "sonuclar": results}
+
+
+@mcp.tool
+async def yargitay_baglam_kur(
+    durum: str,
+    ifadeler: list[str],
+    karar_turleri: list[str] | None = None,
+    anahtar_terimler: list[str] | None = None,
+    daire: str = "",
+    baslangic_tarihi: str = "",
+    bitis_tarihi: str = "",
+    en_fazla_karar: int = 5,
+    yakinlik: int = 20,
+) -> dict[str, Any]:
+    """Bir hukuki durum için bağlam kurar: çok ifadeli ve çok türlü arama,
+    ilk adayların tam metnini okuma, yerel BM25 ile durum metnine göre sıralama
+    ve anahtar terim pasajları.
+
+    Yorum yapmaz; baskın görüşü bu araç belirlemez. Metni okunamayan kararlar
+    'doğrulanmamış' sayılır, pasaj içermez ve listenin sonuna konur.
+    """
+    if not str(durum).strip():
+        raise ValueError("Hukuki durum metni boş olamaz.")
+    turler = _resolve_types(karar_turleri)
+    base = {
+        "daire": daire, "baslangic_tarihi": baslangic_tarihi, "bitis_tarihi": bitis_tarihi,
+        "siralama": "alaka", "sayfa_boyutu": 10, "sayfa": 1,
+    }
+    per_phrase, rows = await _multi_search(ifadeler, base, turler)
+    limit = min(MAX_TEXT_DOCS, max(1, int(en_fazla_karar)))
+    terms = [t for t in (str(x).strip() for x in (anahtar_terimler or [])) if t]
+    window = min(50, max(3, int(yakinlik)))
+
+    texts: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    for row in rows[:limit]:
+        decision_id = _canonical_id(row["id"])
+        text, error = await _text_or_error(decision_id)
+        if text is None:
+            errors[row["id"]] = error or "bilinmeyen hata"
+        else:
+            texts[row["id"]] = text
+
+    scores = _bm25_scores(texts, f"{durum} {' '.join(ifadeler)}")
+    ordered = sorted(texts, key=lambda k: scores.get(k, 0.0), reverse=True)
+    karar_listesi: list[dict[str, Any]] = []
+    for key in ordered:
+        row = next(r for r in rows if r["id"] == key)
+        entry = {**row, "tam_metin_okundu": True, "durum_skoru": scores.get(key, 0.0)}
+        text = texts[key]
+        if terms:
+            entry["pencereler"] = _proximity_windows(text, terms, window=window)
+        else:
+            entry["metin_baslangici"] = " ".join(text[:600].split())
+        karar_listesi.append(entry)
+    for key, error in errors.items():
+        row = next(r for r in rows if r["id"] == key)
+        karar_listesi.append({**row, "tam_metin_okundu": False, "durum": "doğrulanmamış", "hata": error})
+
+    return {
+        "durum": durum.strip(),
+        "kaynak_sistemi": "Adalet Bakanlığı UYAP Mevzuat ve İçtihat / Bedesten",
+        "ifadeler": per_phrase,
+        "karar_turleri": turler,
+        "tekil_karar_sayisi": len(rows),
+        "incelenen_karar_sayisi": len(texts) + len(errors),
+        "dogrulanmamis_karar_sayisi": len(errors),
+        "siralama_yontemi": "yerel BM25 (sözcüksel, anlamsal değil)",
+        "anahtar_terimler": terms,
+        "kararlar": karar_listesi,
+        "uyari": "Bu çıktı kararları ve pasajları verir; baskın görüş ve sonuç hukukçu tarafından değerlendirilmelidir.",
+    }
+
+
 if __name__ == "__main__":
     mcp.run(transport="http", host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
