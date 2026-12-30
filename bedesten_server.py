@@ -682,5 +682,128 @@ async def yargitay_baglam_kur(
     }
 
 
+# ---------------------------------------------------------------------------
+# Doğrulama araçları: künye, alıntı ve atıf denetimi (yalnızca Bedesten).
+# ---------------------------------------------------------------------------
+
+_NO_RE = re.compile(r"(\d{4})\s*/\s*(\d{1,6})")
+_CITATION_RE = re.compile(
+    r"(\d{4})\s*/\s*(\d{1,6})\s*E\.?(?:\s*,?\s*)(?:(\d{4})\s*/\s*(\d{1,6})\s*K\.?)?"
+)
+MAX_CITATIONS = 10
+
+
+def _split_no(value: str) -> tuple[int, int]:
+    m = _NO_RE.fullmatch(str(value).strip())
+    if not m:
+        raise ValueError("Numara 'YYYY/SıraNo' biçiminde olmalıdır, ör. 2025/2668.")
+    return int(m.group(1)), int(m.group(2))
+
+
+async def _find_by_numbers(esas: str, karar: str, karar_turu: str = "Yargıtay Kararı") -> list[dict[str, Any]]:
+    esas_yil, esas_sira = _split_no(esas)
+    karar_yil, karar_sira = _split_no(karar)
+    # Bedesten bir ifade ister; numara filtreleri sonucu zaten daraltır.
+    res = await _search({
+        "aranan_kelime": "karar", "karar_turu": karar_turu,
+        "esas_yil": str(esas_yil), "esas_ilk_sira_no": str(esas_sira), "esas_son_sira_no": str(esas_sira),
+        "karar_yil": str(karar_yil), "karar_ilk_sira_no": str(karar_sira), "karar_son_sira_no": str(karar_sira),
+        "sayfa_boyutu": 5, "sayfa": 1,
+    })
+    return res["kararlar"]
+
+
+@mcp.tool
+async def yargitay_kunye_dogrula(
+    esas_no: str,
+    karar_no: str,
+    karar_turu: str = "Yargıtay Kararı",
+) -> dict[str, Any]:
+    """Esas ve karar numarasıyla kararı Bedesten'de bulur; künyeyi döner.
+
+    Örnek: esas_no='2025/2668', karar_no='2025/5244'. Bulunamazsa
+    'bulundu: false' döner; bu, kararın olmadığı anlamına gelmez, yalnızca
+    bu kaynakta bulunamadığını gösterir.
+    """
+    rows = await _find_by_numbers(esas_no, karar_no, karar_turu)
+    return {
+        "esas_no": esas_no.strip(), "karar_no": karar_no.strip(),
+        "karar_turu": karar_turu, "bulundu": bool(rows),
+        "eslesen_kararlar": rows[:5],
+        "kaynak_sistemi": "Adalet Bakanlığı UYAP Mevzuat ve İçtihat / Bedesten",
+    }
+
+
+def _norm_space(value: str) -> str:
+    return " ".join(_norm(value).split())
+
+
+@mcp.tool
+async def yargitay_alinti_dogrula(karar_id: str, alinti: str) -> dict[str, Any]:
+    """Verilen alıntının karar tam metninde birebir (boşluk ve büyük/küçük harf
+    farkı hariç) geçip geçmediğini kontrol eder.
+
+    Eşleşme yoksa 'eslesti: false' döner; alıntı kararda yoksa yanlış ya da
+    uydurma olabilir. Yakın eşleşme aranmaz.
+    """
+    quote = _norm_space(alinti)
+    if len(quote) < 15:
+        raise ValueError("Doğrulama için en az 15 karakterlik alıntı gerekir.")
+    decision_id = _canonical_id(karar_id)
+    text, error = await _text_or_error(decision_id)
+    if text is None:
+        return {"id": f"yargitay:{decision_id}", "tam_metin_okundu": False, "eslesti": None,
+                "durum": "doğrulanmamış", "hata": error}
+    found = quote in _norm_space(text)
+    return {
+        "id": f"yargitay:{decision_id}",
+        "kaynak": f"{PUBLIC_DECISION_URL}/{decision_id}",
+        "tam_metin_okundu": True,
+        "eslesti": found,
+        "durum": "doğrulandı" if found else "eşleşmedi",
+    }
+
+
+def _parse_citations(text: str) -> list[tuple[str, str]]:
+    """Metinde 'YYYY/N E.' ve 'YYYY/N K.' biçimli esas-karar çiftlerini ayıklar."""
+    pairs: list[tuple[str, str]] = []
+    for m in _CITATION_RE.finditer(text):
+        esas = f"{m.group(1)}/{m.group(2)}"
+        if m.group(3) and m.group(4):
+            pairs.append((esas, f"{m.group(3)}/{m.group(4)}"))
+    return pairs
+
+
+@mcp.tool
+async def yargitay_atif_denetle(metin: str) -> dict[str, Any]:
+    """Bir metindeki 'YYYY/N E., YYYY/M K.' biçimli Yargıtay atıflarını ayıklar ve
+    her birini Bedesten'de künyesiyle doğrular.
+
+    En fazla 10 atıf denetlenir. 'bulundu: false' olan atıflar kaynakta
+    bulunamadı demektir; yanlış ya da uydurma olabilir, ama bu kesin bir hüküm
+    değildir. Metni okunamayan atıflar 'doğrulanmamış' işaretlenir.
+    """
+    pairs = _parse_citations(metin or "")
+    if not pairs:
+        return {"atif_sayisi": 0, "sonuclar": [],
+                "uyari": "Metinde 'YYYY/N E., YYYY/M K.' biçiminde atıf bulunamadı."}
+    results = []
+    for esas, karar in pairs[:MAX_CITATIONS]:
+        try:
+            rows = await _find_by_numbers(esas, karar)
+            results.append({"esas_no": esas, "karar_no": karar, "bulundu": bool(rows),
+                            "durum": "doğrulandı" if rows else "bulunamadı",
+                            "eslesen_kararlar": rows[:3]})
+        except Exception as exc:
+            results.append({"esas_no": esas, "karar_no": karar, "bulundu": None,
+                            "durum": "doğrulanmamış", "hata": f"{type(exc).__name__}: {exc}"})
+    return {
+        "atif_sayisi": len(pairs),
+        "denetlenen": min(len(pairs), MAX_CITATIONS),
+        "sonuclar": results,
+        "uyari": "'bulunamadı' kesin hüküm değildir; kaynak kapsamı sınırlı olabilir.",
+    }
+
+
 if __name__ == "__main__":
     mcp.run(transport="http", host="0.0.0.0", port=int(os.getenv("PORT", "8000")))

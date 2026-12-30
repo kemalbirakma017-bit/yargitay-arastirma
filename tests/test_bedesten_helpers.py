@@ -109,3 +109,22 @@ class Bm25AndTypesTest(unittest.TestCase):
     def test_resolve_types_rejects_unknown(self):
         with self.assertRaises(ValueError):
             server._resolve_types(["Anayasa Mahkemesi Kararı"])
+
+
+class VerificationHelpersTest(unittest.TestCase):
+    def test_split_no_parses_esas_and_karar(self):
+        self.assertEqual(server._split_no("2025/2668"), (2025, 2668))
+
+    def test_split_no_rejects_bad_format(self):
+        with self.assertRaises(ValueError):
+            server._split_no("2025-2668")
+
+    def test_parse_citations_pairs_esas_and_karar(self):
+        text = "Yargıtay 3. HD, 2019/1234 E., 2020/5678 K. sayılı kararında ..."
+        self.assertEqual(server._parse_citations(text), [("2019/1234", "2020/5678")])
+
+    def test_parse_citations_ignores_unpaired(self):
+        self.assertEqual(server._parse_citations("2019/1234 E. tek başına"), [])
+
+    def test_norm_space_ignores_case_and_whitespace(self):
+        self.assertEqual(server._norm_space("Kira   Bedeli\n Artışı"), "kira bedeli artışı")
